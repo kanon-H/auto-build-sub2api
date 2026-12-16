@@ -78,6 +78,9 @@ func (c *Client) UserResourceDetailedWithExpiry(ctx context.Context, cred Creden
 			Data struct {
 				Accounts []struct {
 					PackageName         string `json:"PackageName"`
+					DeductionEndTime    int64  `json:"DeductionEndTime"`
+					ExpiredTime         string `json:"ExpiredTime"`
+					PackageEndTime      string `json:"PackageEndTime"`
 					CycleEndTime        string `json:"CycleEndTime"` // "2006-01-02 15:04:05"，缺省/空 = 无到期
 					CapacitySize        int64  `json:"CapacitySize"`
 					CapacityRemain      int64  `json:"CapacityRemain"`
@@ -85,6 +88,7 @@ func (c *Client) UserResourceDetailedWithExpiry(ctx context.Context, cred Creden
 					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+					CapacityUnit        string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -94,6 +98,9 @@ func (c *Client) UserResourceDetailedWithExpiry(ctx context.Context, cred Creden
 	}
 	out := &Balance{}
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditUnit(acct.CapacityUnit) {
+			continue
+		}
 		r, _, size := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -113,7 +120,7 @@ func (c *Client) UserResourceDetailedWithExpiry(ctx context.Context, cred Creden
 		if r <= 0 {
 			continue
 		}
-		end, ok := parsePackageEndTime(acct.CycleEndTime)
+		end, ok := resolvePackageExpiryTime(acct.DeductionEndTime, acct.ExpiredTime, acct.PackageEndTime, acct.CycleEndTime)
 		if !ok || !end.After(now) {
 			continue
 		}
@@ -228,6 +235,12 @@ func (c *Client) enterpriseResource(ctx context.Context, cred Credentials, soon 
 	return out, nil
 }
 
+// isCreditUnit 计量单位是否为积分；资源点包（"point"）同列在 Accounts 里，但属于另一套余额。
+func isCreditUnit(unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	return u == "" || u == "credits" || u == "credit"
+}
+
 // respAccount 供 packageRemainUsed 解析的套餐字段。
 type respAccount struct {
 	CapacityRemain      int64
@@ -269,17 +282,34 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 	return remain, used, size
 }
 
+// resolvePackageExpiryTime 解析单个套餐的到期时刻：优先 DeductionEndTime（可抵扣
+// 窗口结束，真失效时刻），缺失依次回落 ExpiredTime / PackageEndTime / CycleEndTime。
+func resolvePackageExpiryTime(deductionEndTime int64, expiredTime, packageEndTime, cycleEndTime string) (time.Time, bool) {
+	if deductionEndTime > 0 {
+		return time.UnixMilli(deductionEndTime).In(softRateResetLoc), true
+	}
+	for _, raw := range []string{expiredTime, packageEndTime, cycleEndTime} {
+		if t, ok := parsePackageEndTime(raw); ok {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // parsePackageEndTime 统一解析上游套餐到期时间。空值、格式异常返回 false，
 // 调用方据此保守地不把该包计入最早到期路由。
 func parsePackageEndTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}, false
 	}
-	t, err := time.ParseInLocation(packageEndLayout, raw, softRateResetLoc)
-	if err != nil {
-		return time.Time{}, false
+	if t, err := time.ParseInLocation(packageEndLayout, raw, softRateResetLoc); err == nil {
+		return t, true
 	}
-	return t, true
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.In(softRateResetLoc), true
+	}
+	return time.Time{}, false
 }
 
 // CreditPackage 单个积分包的构成明细（面板「积分构成」用）。
@@ -352,6 +382,7 @@ func (c *Client) CreditPackages(ctx context.Context, cred Credentials) ([]Credit
 					PackageCode    string `json:"PackageCode"`
 					SubProductCode string `json:"SubProductCode"`
 					SubProductName string `json:"SubProductName"`
+					CapacityUnit   string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -363,6 +394,9 @@ func (c *Client) CreditPackages(ctx context.Context, cred Credentials) ([]Credit
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		cp := CreditPackage{
 			Name:           p.PackageName,
 			PackageCode:    p.PackageCode,

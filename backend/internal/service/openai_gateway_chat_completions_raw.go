@@ -113,8 +113,24 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(upstreamBody, upstreamModel); normalized {
 		upstreamBody = normalizedBody
 	}
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, upstreamBody); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
+		}
+		return nil, policyErr
+	} else if changed {
+		upstreamBody = cappedBody
+	}
 
 	// 4. Apply OpenAI fast policy on the CC body
+	if openai.GPT63ModelID(upstreamModel) != "" {
+		normalized, _, err := normalizeGPT6ResponsesSampling(upstreamBody, upstreamModel)
+		if err != nil {
+			return nil, err
+		}
+		upstreamBody = normalized
+	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, upstreamBody)
 	if policyErr != nil {
 		var blocked *OpenAIFastBlockedError
@@ -217,7 +233,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		if credErr != nil {
 			return nil, fmt.Errorf("parse workbuddy credentials: %w", credErr)
 		}
-		upstreamBody = prepareWorkbuddyForwardBody(workbuddyCred, account, upstreamBody)
+		upstreamBody = prepareWorkbuddyForwardBody(workbuddyCred, account, upstreamBody, workbuddySessionKey(c))
 		SetActualOpenAIUpstreamEndpoint(c, workbuddyChatEndpointPath)
 	}
 	// Record the final provider-normalized effort, so usage and pricing match
@@ -469,6 +485,9 @@ scanStream:
 			line = stripEmptyChatToolCallIdentityFromSSELine(line)
 
 			line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+			if workbuddyStream {
+				line = normalizeWorkbuddyEmptyChoicesSSELine(line)
+			}
 			writeLine(line)
 			// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 			flushPending = true
